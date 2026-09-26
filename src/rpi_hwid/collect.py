@@ -35,6 +35,7 @@ DEFAULT_USERS = (getpass.getuser(), "pi")
 def probe_source(
     fpga: bool = False, jtag: bool = False, flash: bool = False, tinytapeout: bool = False,
     take_port: bool = True, esp32: bool = False, esp32_read: Sequence[str] = (),
+    sdr: bool = False,
 ) -> str:
     """The script to feed to ``python3 -`` on a host.
 
@@ -45,7 +46,7 @@ def probe_source(
     """
     pkg = resources.files("rpi_hwid")
     probe = pkg.joinpath("probe.py").read_text()
-    if not fpga and not tinytapeout and not esp32:
+    if not fpga and not tinytapeout and not esp32 and not sdr:
         return probe
     extra = ""
     glue = "\n\n_doc = collect()\n_doc['verdict'] = verdict(_doc)\n"
@@ -63,6 +64,10 @@ def probe_source(
         # named for this host only
         extra += "\n" + pkg.joinpath("esp32.py").read_text()
         glue += f"merge_esp32(_doc, collect_esp32({list(esp32_read)!r}))\n"
+    if sdr:
+        # the radios: sysfs and a Pluto's network IIO context, nothing opened
+        extra += "\n" + pkg.joinpath("sdr.py").read_text()
+        glue += "merge_sdr(_doc, collect_sdr())\n"
     glue += "print(json.dumps(_doc, indent=1))\n"
     return "RPI_HWID_EMBEDDED = True\n" + probe + extra + glue
 
@@ -90,9 +95,10 @@ def probe_host(
     take_port: bool = True,
     esp32: bool = False,
     esp32_read: Sequence[str] = (),
+    sdr: bool = False,
 ) -> Result:
     """Run the probe on one host; `host` may carry its own ``user@``."""
-    source = probe_source(fpga, jtag, flash, tinytapeout, take_port, esp32, esp32_read)
+    source = probe_source(fpga, jtag, flash, tinytapeout, take_port, esp32, esp32_read, sdr)
     args = ["--json"]
     if "@" in host:
         user_list: Sequence[str] = [host.split("@", 1)[0]]
@@ -161,6 +167,7 @@ def collect(
     take_port: bool = True,
     esp32: bool = False,
     esp32_read: Sequence[str] = (),
+    sdr: bool = False,
 ) -> list[Result]:
     """Probe every host and write ``<out_dir>/<host>.json`` for each success.
 
@@ -183,7 +190,7 @@ def collect(
         return probe_host(host, users, jump, fpga or host in jtag_hosts,
                           host in jtag_hosts, host in flash_hosts, tinytapeout=tinytapeout,
                           take_port=take_port, esp32=esp32 or host in reads,
-                          esp32_read=reads.get(host, ()))
+                          esp32_read=reads.get(host, ()), sdr=sdr)
 
     results: list[Result] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
