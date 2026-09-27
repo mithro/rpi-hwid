@@ -86,6 +86,13 @@ def test_a_jedec_id_looks_up_a_name_a_vendor_and_a_size(jedec, name, vendor, siz
     assert (db.name(jedec), db.vendor(jedec), db.size(jedec)) == (name, vendor, size)
 
 
+def test_a_manufacturer_byte_names_whose_it_mostly_is():
+    # Boya's BY25Q32 (0x684016) is in neither table, but its other parts are
+    assert db.manufacturer(0x68) == "Boya/BoHong Microelectronics"
+    assert db.manufacturer(0xEF) == "Winbond"
+    assert db.manufacturer(0x5A) is None
+
+
 def test_a_size_the_sources_disagree_on_is_no_size():
     # flashrom addresses only the first 16 MiB of an S25FL256S and says so;
     # Linux has the whole 32 MiB

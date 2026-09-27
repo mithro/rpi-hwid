@@ -155,6 +155,21 @@ def vendor(jedec: int | str) -> str | None:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+def manufacturer(code: int) -> str | None:
+    """The vendor most parts with manufacturer byte `code` give, or None.
+
+    A guess, and used only as one: the byte is a JEP106 code, which is
+    unique only within a bank, so 0x20 is Micron's and XMC's alike. It
+    helps someone find the datasheet for an id no table lists.
+    """
+    counts: Counter[str] = Counter(
+        str(r["vendor"]) for key, rows in load()["parts"].items()
+        if int(key[:2], 16) == code for r in rows if r["vendor"])
+    if not counts:
+        return None
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
 def size(jedec: int | str) -> int | None:
     """The size in bytes the sources agree on, or None where any two differ
     or none gives one."""

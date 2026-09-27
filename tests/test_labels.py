@@ -249,7 +249,17 @@ def test_the_smaller_acorn_is_the_cle_101(docs):
     # pi-sw2-p48's Acorn, RDID 01 02 19 read by the Acorn deployment
     ("0x010219", "Spansion", "S25Fx256S", "32 MiB"),
     ("0xef4018", "Winbond", "W25Q128xx", "16 MiB"),
-    ("0xc22019", "Macronix", None, "32 MiB"),     # vendor and density, no part
+    # No hand-written entry, so flashrom's and Linux's tables name the part
+    # (rpi_hwid.spi_flash_parts): MX25L25635F and MX25L25645G share this id,
+    # and the letters they differ in are written as x.
+    ("0xc22019", "Macronix", "MX25L256x5x", "32 MiB"),
+    # GD25Q32 and GD25Q32B, and a vendor the hand-written table never had
+    ("0xc84016", "GigaDevice", "GD25Q32x", "4 MiB"),
+    # an Atmel capacity byte is not log2 of the size, so the tables give it
+    ("0x1f4701", "Atmel", "AT25DF321A", "4 MiB"),
+    # an id no table lists: its own bytes still give the density, and the
+    # label generator refuses it (test_a_bare_jedec_id_stops_label_generation)
+    ("0x5a1018", None, None, "16 MiB"),
     ("0x000000", None, None, None),
     (None, None, None, None), ("junk", None, None, None),
 ])
@@ -1053,9 +1063,6 @@ def test_no_shuttle_mark_is_a_wordmark():
     ("0xef4017", "Winbond W25Q64xx  ·  8 MiB"),      # BV CV FV: pi-sw1-p38's
     ("0xef4018", "Winbond W25Q128xx  ·  16 MiB"),
     ("0xef4019", "Winbond W25Q256xx  ·  32 MiB"),
-    # a manufacturer byte nobody here has met: there is no family to name,
-    # and the id is still the one fact in hand
-    ("0x5a1018", "0x5a1018  ·  16 MiB"),
 ])
 def test_the_flash_line_never_asserts_a_part_number_nobody_read(jedec, line):
     """Vendor and density come out of the id's own bytes -- the JEP106
@@ -1108,6 +1115,59 @@ def test_sfdp_tells_an_s25fl127s_from_an_s25fl128s(sfdp, line):
     assert labels.flash_text(labels.flash_from_jedec("0x012018", "0x4d0180", sfdp)) == line
     # ...and changes nothing where the family byte already said it all
     assert labels.flash_from_jedec("0x010219", "0x4d0180", sfdp)["part"] == "S25FL256S"
+
+
+@pytest.mark.parametrize(("jedec", "extended", "sfdp", "hand", "imported"), [
+    # Every id the hand-written tables name is also in flashrom's and Linux's,
+    # under a name worked out from their rows alone. The hand-written one is
+    # argued from datasheets and real reads, so it wins: the NeTV2's Macronix
+    # has the same parts either way but the tables add a letter for the D in
+    # MX25L6405D; the Arty's Micron is settled by its extended id, which the
+    # tables do not key on; and the FL-S at 0x012018 by its SFDP.
+    ("0xc22017", None, None, "MX25L64xx", "MX25L64xxx"),
+    ("0x20ba18", "0x100000", None, "N25Q128", "MT25QL128/N25Q128xx3x"),
+    ("0x012018", "0x4d0180", "1.6", "S25FL127S", "S25xx12xxx"),
+])
+def test_the_hand_written_names_win_over_the_imported_ones(jedec, extended, sfdp, hand,
+                                                           imported):
+    from rpi_hwid import spi_flash_parts
+
+    assert labels.flash_from_jedec(jedec, extended, sfdp)["part"] == hand
+    assert spi_flash_parts.name(int(jedec, 16)) == imported
+
+
+def test_a_bare_jedec_id_stops_label_generation():
+    """A flash whose id names no part -- in the hand-written table or in
+    flashrom's and Linux's -- would print as its hex: a "bare JEDEC id",
+    which is a placeholder, not a part. So generation stops, naming the host,
+    the board, what the chip answered and exactly where to add it."""
+    docs = _arty(flash_jedec="0x5a1018", flash_extended_id="0x001122",
+                 flash_sfdp="1.6", flash_uid_state="read",
+                 flash_uid="0123456789abcdef")
+    # the record keeps the id: it is only the label that is refused
+    (rec,) = labels.fpga_records(docs)
+    assert rec.flash_jedec == "0x5a1018"
+    with pytest.raises(labels.UnknownFlashPartError) as caught:
+        list(labels.all_labels(docs, {"fpga"}))
+    message = str(caught.value)
+    for fact in ("pi3", "arty", "0x5a1018", "0x001122", "SFDP 1.6", "16 MiB",
+                 # where it goes, in what form, and on whose word
+                 "JEDEC_PART", "src/rpi_hwid/labels.py", '0x5A1018: "', "datasheet",
+                 # ...and the other way in, if upstream has it by now
+                 "uv run tools/spi_flash_parts.py"):
+        assert fact in message, fact
+    # nor is it a flash that was not read, which has its own error
+    assert not isinstance(caught.value, labels.FlashNotReadError)
+
+
+def test_a_bare_jedec_id_on_a_reworked_cynthion_stops_it_too():
+    """The Cynthion's BOM names its flash only while the chip agrees with it;
+    a chip that answers something no table knows is a bare id like any
+    other."""
+    with pytest.raises(labels.UnknownFlashPartError) as caught:
+        list(labels.all_labels(_cynthion(flash_jedec="0x5a1018"), {"cynthion"}))
+    assert "rpi5-netv2" in str(caught.value)
+    assert "cynthion" in str(caught.value)
 
 
 def _arty(**flash):
@@ -1212,8 +1272,9 @@ def _cynthion(**flash):
     # it, so the board does not change its label by being read.
     ("0xef4016", "Winbond W25Q32JV  ·  4 MiB"),
     # asked, and it answered something else -- a reworked board. The chip is
-    # the better witness to its own identity than a document about the design.
-    ("0xc84016", "GigaDevice 0xc84016  ·  4 MiB"),
+    # the better witness to its own identity than a document about the design,
+    # and flashrom and Linux both list GD25Q32 and GD25Q32B at its id.
+    ("0xc84016", "GigaDevice GD25Q32x  ·  4 MiB"),
 ])
 def test_the_cynthions_flash_reads_the_same_whichever_way_it_is_learned(jedec, line):
     """Its type comes from the revision's bill of materials, and from the chip
