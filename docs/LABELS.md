@@ -207,6 +207,45 @@ with a blank on it still gets printed, peeled and stuck to a board. A fact
 that is not an identifier and was not read — an Arty's flash part, say — is
 simply left off rather than announced.
 
+### The flash part
+
+The flash row names the configuration flash's part from the JEDEC id it
+answered, with the vendor and the density. The part comes from, in order:
+
+1. the tables in `rpi_hwid.labels` — `JEDEC_PART`, and the extended-id and
+   SFDP rules beside it — each entry argued from a datasheet or a real read.
+   They win wherever they have one: the Arty's `0x20ba18` is an N25Q128 or an
+   MT25QL128 by its extended id, and pi9's `0x012018` an S25FL127S by its SFDP,
+   which no imported table can say;
+2. the part database imported from flashrom's and Linux's SPI NOR tables,
+   [`src/rpi_hwid/spi_flash_parts.json`](SPI_FLASH_PARTS.md), for the hundreds of
+   ids nobody here has written up.
+
+A JEDEC id is answered by a family, not a part, so what prints is every part
+at that id with the letters it cannot settle written as x: `W25Q32xx` for
+Winbond's W25Q32BV to JV, `GD25Q32x` for GD25Q32 and GD25Q32B. Two families at
+one id are both named (`N25Q128/MT25QL128`).
+
+**A flash whose id names no part stops label generation.** It would otherwise
+print its own hex — a "bare JEDEC id", which is a placeholder and not a part.
+The error names the host, the board, what the chip answered and how to add it:
+
+```
+pi3: the arty board's configuration flash answered JEDEC id 0x684016
+(manufacturer 0x68, which the imported tables give to Boya/BoHong
+Microelectronics; 4 MiB), and no table names that part -- not JEDEC_PART in
+src/rpi_hwid/labels.py, nor the part database imported from flashrom v1.8.0
+and Linux v7.2 (src/rpi_hwid/spi_flash_parts.json) -- so its label would print
+the bare id. Identify the chip from its package marking or the board's bill of
+materials and add it to JEDEC_PART in src/rpi_hwid/labels.py, one line per id:
+`0x684016: "<part>",  # <vendor> <datasheet title and revision>, <the table
+giving this id>`, ...
+```
+
+So a part goes into `JEDEC_PART` with the datasheet that gives its id, or,
+where flashrom or Linux has since added it, the database is regenerated. The id
+itself stays in the probe document either way.
+
 Nothing a reflash could change appears on any of them. Which gateware a
 Cynthion is running settles whether its USB serial may be trusted as the flash
 uid, and then stays in the probe document where it belongs.

@@ -1143,6 +1143,13 @@ JEDEC_VENDOR = {
 # name a person can read and search for; the id's hex is not, and one of the
 # parts would be a part number nobody read. Which parts share an id is taken
 # from flashrom's include/flashchips.h, which lists them beside each id.
+#
+# An id not here is looked up in the part database imported from flashrom's
+# and Linux's tables (rpi_hwid.spi_flash_parts, docs/SPI_FLASH_PARTS.md), and
+# one neither knows stops label generation (UnknownFlashPartError). A line
+# belongs here when it can say more than that database -- a better family
+# name, argued from the datasheets -- or when the database lacks the id:
+# one per id, with the datasheet that gives it.
 JEDEC_PART = {
     # MX25L6405, 6405D, 6406E, 6408E, 6436E, 6445E, 6465E, 6473E: the NeTV2's
     0xC22017: "MX25L64xx",

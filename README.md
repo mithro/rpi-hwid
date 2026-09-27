@@ -211,6 +211,8 @@ rpi-hwid revision CODE…                               decode Pi revision codes
   document the rest of the package consumes, and reading it from Python.
 - [docs/LABELS.md](docs/LABELS.md) — the derived names, the five label layouts,
   the label options and the artwork.
+- [docs/SPI_FLASH_PARTS.md](docs/SPI_FLASH_PARTS.md) — the SPI flash part
+  database imported from flashrom and Linux, its pinned sources and licence.
 - [docs/DEVELOPING.md](docs/DEVELOPING.md) — contributor notes.
 - [RELEASING.md](RELEASING.md) — how a version reaches PyPI and apt.
 
