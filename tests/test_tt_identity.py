@@ -5,6 +5,8 @@ its REPL, not even Ctrl-C; fpgas-verify had read it at boot."""
 
 from __future__ import annotations
 
+import pytest
+
 from rpi_hwid import tinytapeout
 
 SERIAL = "de636c65c34d6a25"
@@ -63,3 +65,29 @@ def test_a_board_its_repl_named_is_left_as_read():
 def test_without_a_readable_identity_nothing_is_named():
     for identity in (None, {}, dict(IDENTITY, schema="other"), dict(IDENTITY, identity_version=2)):
         assert merge([CANDIDATE], identity)["verdict"]["tinytapeout"] == [CANDIDATE]
+
+
+@pytest.mark.parametrize(("fields", "why"), [
+    ({}, "it names no chip"),
+    ({"tinytapeout_error": "not a Tiny Tapeout board"}, "not a Tiny Tapeout board"),
+    ({"chip": "asic", "tinytapeout_error": "the SDK did not start"}, "the SDK did not start"),
+])
+def test_an_entry_that_identified_nothing_names_no_board(fields, why):
+    """fpgas-verify lists every MicroPython RP2 on USB as "tt" before asking
+    it anything: that alone does not make a Pico a Tiny Tapeout board."""
+    entry = {"board": "tt", "kind": "tt", "serial": SERIAL, "usb_serial": SERIAL, "usb": "1-1.4"}
+    doc = merge([CANDIDATE], dict(IDENTITY, boards=[dict(entry, **fields)]))
+    board, = doc["verdict"]["tinytapeout"]
+    assert board["kind"] == "rp2-micropython"
+    assert board["how"] == f"{CANDIDATE['how']}; fpgas-verify did not identify it either: {why}"
+    assert doc["verdict"]["summary"]["tinytapeout"] == []
+
+
+def test_what_came_from_the_boot_report_is_not_said_to_be_read_now():
+    entry = dict(IDENTITY["boards"][0], from_report=["chip", "shuttle"])
+    board, = merge([CANDIDATE], dict(IDENTITY, boards=[entry]))["verdict"]["tinytapeout"]
+    assert board["from_report"] == ["chip", "shuttle"]
+    assert "from the boot check's report, not read now: chip, shuttle" in board["how"]
+    live, = merge([CANDIDATE], IDENTITY)["verdict"]["tinytapeout"]
+    assert live["from_report"] == []
+    assert "boot check" not in live["how"]

@@ -423,7 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--read-tt-rom", action="append", metavar="HOST",
                    help="read the Tiny Tapeout chip ROM on this host where the board's SDK "
                         "would not (a TT04): selects project 0 and drives ui_in, then "
-                        "enables the project that was loaded again (implies --tinytapeout)")
+                        "enables again the project the SDK had enabled. Not put back: the "
+                        "last value on ui_in, a clock set by hand, and a project the SDK "
+                        "does not know it had enabled, which the board's line then says "
+                        "(implies --tinytapeout)")
     p.add_argument("--no-stop-service", action="store_true",
                    help=NO_STOP_SERVICE_HELP)
     p.add_argument("--esp32", action="store_true",

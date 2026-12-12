@@ -1988,15 +1988,16 @@ def test_own_pids_include_this_process_and_its_parent():
 def systemctl(monkeypatch):
     """Record every command the service control runs, in order, and let a
     test declare which of them fail. Yields (calls, fails); a key of `fails`
-    that appears in a command's text gives that command its result."""
+    that appears in a command's text gives that command its result, or the
+    next one of a list of them."""
     calls: list[list[str]] = []
-    fails: dict[str, tuple[int, str]] = {}
+    fails: dict[str, tuple[int, str] | list[tuple[int, str]]] = {}
 
     def fake_run_cmd(args, timeout=20):
         calls.append(list(args))
         for needle, result in fails.items():
             if needle in " ".join(args):
-                return result
+                return result.pop(0) if isinstance(result, list) else result
         return (0, "")
     monkeypatch.setattr(tinytapeout, "run_cmd", fake_run_cmd)
     return calls, fails
@@ -2057,8 +2058,18 @@ def test_a_failed_restart_leaves_the_deadman_armed(busy_board, systemctl):
     # the timer is now the only thing left that will bring the service
     # back, so it must not be cancelled: the one mention of it is the
     # stale-timer clear that arming does first
-    assert sum(tinytapeout.RESTORE_UNIT in " ".join(c) for c in calls) == 2
-    assert "systemd-run" in " ".join(calls[2])
+    ran = [" ".join(c) for c in calls]
+    armed = next(i for i, c in enumerate(ran) if "systemd-run" in c)
+    assert f"sudo -n systemctl stop {tinytapeout.RESTORE_UNIT}.timer" not in ran[armed:]
+
+
+def test_a_deadman_that_failed_before_is_cleared_before_the_next_is_armed(busy_board, systemctl):
+    """systemd-run refuses the name of a unit still loaded as failed."""
+    calls, _ = systemctl
+    tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+    ran = [" ".join(c) for c in calls]
+    cleared = ran.index(f"sudo -n systemctl reset-failed {tinytapeout.RESTORE_UNIT}.service")
+    assert cleared < next(i for i, c in enumerate(ran) if "systemd-run" in c)
 
 
 def test_a_bridge_that_ignores_sigterm_is_killed_and_given_back(busy_board, systemctl):
@@ -2066,7 +2077,7 @@ def test_a_bridge_that_ignores_sigterm_is_killed_and_given_back(busy_board, syst
     90 s (2026-10-18). The rig is the reader's while it is read, so the
     service is killed, the board read, and the service started again."""
     calls, fails = systemctl
-    fails["stop fpgas-tt.service"] = (1, "timed out after 20 s")
+    fails["stop fpgas-tt.service"] = [(1, "timed out after 20 s"), (0, "")]
 
     answer = tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
 
@@ -2078,11 +2089,26 @@ def test_a_bridge_that_ignores_sigterm_is_killed_and_given_back(busy_board, syst
     killed = ran.index("sudo -n systemctl kill --signal=SIGKILL fpgas-tt.service")
     started = ran.index("sudo -n systemctl start fpgas-tt.service")
     assert stopped < killed < started
+    # stopped again after the kill: Restart=always would bring it back
+    again = ran.index("sudo -n systemctl stop fpgas-tt.service", killed)
+    assert killed < again < started
     # the deadman is armed afresh once the bridge is killed: the stop's own
     # timeout has used up part of its delay, and it once fired mid-read
     rearmed = [i for i, c in enumerate(ran) if "systemd-run" in c]
     assert len(rearmed) == 2
     assert killed < rearmed[1] < started
+
+
+def test_a_bridge_not_stopped_after_the_kill_is_not_called_stopped(busy_board, systemctl):
+    calls, fails = systemctl
+    fails["stop fpgas-tt.service"] = [(1, "timed out after 20 s"), (1, "still there")]
+
+    answer = tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+
+    assert "killing it failed: still there" in answer["error"]
+    assert answer["service"] == {"unit": "fpgas-tt.service", "stopped": False,
+                                 "deadman": True, "restored": None, "killed": False}
+    assert calls[-1] == ["sudo", "-n", "systemctl", "stop", "fpgas-tt.service"]
 
 
 def test_a_bridge_that_cannot_be_killed_leaves_the_deadman_armed(busy_board, systemctl):
