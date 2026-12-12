@@ -140,7 +140,9 @@ Autofocus is settled in this order:
    to the chip, so this shows what the boot config says, not that a chip
    answered.
 2. **A chip answering at `0x0c`** with no driver, which is where every lens
-   driver the Pi overlays know sits. One byte is read, as root, never written;
+   driver the Pi overlays know sits. One byte is read, as root, never written
+   (and, where that read fails with `EIO`, one byte from each of `0x0d` and
+   `0x0e` as well -- see step 3);
    `i2c-dev` is loaded for the read where it is not loaded, and unloaded after;
    the loaded i2c modules and `/dev/i2c-*` nodes are compared before and after,
    and a module that will not unload, or anything else left different, stops
@@ -148,8 +150,53 @@ Autofocus is settled in this order:
    An answer is `autofocus: true`.
 3. **Silence at `0x0c`** is `autofocus: false` only while the sensor is powered
    (its runtime status is `active`, as it is while a stream runs). A lens
-   driver fed from the sensor's supply is off when the sensor is, so silence
-   from an idle camera is `null`.
+   driver fed from the sensor's supply is off when the sensor is, so an idle
+   sensor is held on for the read: `on` is written to its `power/control`
+   (`sudo -n`), which resumes it through runtime PM as a stream would; the
+   probe waits up to 2 s for `active`, reads the address, and writes the old
+   control (`auto`) back.
+   - The control is compared before and after like the i2c modules, and one
+     not put back stops the probe. So does a sensor that has not gone back
+     to the status it was found in once its own `autosuspend_delay_ms` and
+     2 s more have passed, since writing `auto` back only lets it suspend
+     (`suspending` counts as back where it was found `suspended`).
+   - Where the control cannot be written (no passwordless sudo), the lens is
+     asked unpowered and the rest of the probe goes on: an answer still
+     counts, silence is `null`, and the evidence says the sensor could not be
+     held on, and why.
+   - A sensor with no runtime PM has none to hold it on with -- its status
+     reads `unsupported`, and nothing is written to it -- and one that never
+     reaches `active` was not powered: silence from either is `null`, and the
+     evidence says which. So is a sensor whose `autosuspend_delay_ms` is
+     negative, which prevents the suspend that would put it back: it is not
+     resumed at all, and the lens is asked as it stands.
+   - A control someone already set to `on` is read as it is and left so.
+   - A sensor found `active` is read as it stands, and its status is read
+     again after: one that autosuspended between the two (the read is not
+     instant -- `i2c-dev` may be loaded and its node waited for first) settles
+     nothing, rather than counting as a powered read.
+   - A sensor still up when the wait runs out, but held by something else by
+     then (a stream started while the probe read), is that user's to power and
+     stops nothing.
+   - Silence is a NAK (`ENXIO` or `EREMOTEIO`): the bus carried the question
+     and the address said nothing is there. On the Pi camera buses an empty
+     address comes back `EIO` instead, so an `EIO` at `0x0c` is read as silence
+     where `0x0d` and `0x0e` -- addresses no camera module uses -- fail with
+     the very same `EIO`. Those two are read only once `0x0c` has failed that
+     way, and an address a driver owns is refused by the `I2C_SLAVE` ioctl
+     before anything reaches the wire.
+   - That silence is inferred rather than heard, and the document keeps it
+     apart: the result is `nak-eio`, not `nak`, and the evidence line names the
+     two references. It cannot be told apart from a bus something is holding --
+     in `i2c-bcm2835` a NAK is `EREMOTEIO` and `EIO` is what is left after the
+     clock-stretch timeout, which fails at every address alike. What keeps it
+     honest is the sensor: the field is settled only on a camera powered for
+     the read, and a bus nothing can drive is one its sensor could not have
+     resumed on -- and where the probe held an idle sensor on itself, that
+     resume is a transaction the same bus carried, moments before.
+   - Anything else leaves the lens unread: a timeout, or a reference that
+     answers or fails differently, and the message names the reference that
+     disagreed.
 
 Which lens driver chip it is cannot be read either: the common ones (AD5398,
 DW9714) have no ID register.
