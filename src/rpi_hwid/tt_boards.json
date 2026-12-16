@@ -143,28 +143,28 @@
     },
     "ttgf0p3": {
       "chip_page": "https://tinytapeout.com/chips/ttgf0p3/",
-      "colour": null,
+      "colour": "Green",
       "colour_hex": null,
-      "ic_type": null,
-      "silk": null,
+      "ic_type": "CoB",
+      "silk": "White",
       "silk_hex": null,
       "tapeout": "TTGF0p3"
     },
     "ttgf26a": {
       "chip_page": "https://tinytapeout.com/chips/ttgf26a/",
-      "colour": null,
+      "colour": "White",
       "colour_hex": null,
-      "ic_type": null,
-      "silk": null,
+      "ic_type": "CoB",
+      "silk": "Black",
       "silk_hex": null,
       "tapeout": "TTGF26a"
     },
     "ttgf26b": {
       "chip_page": "https://tinytapeout.com/chips/ttgf26b/",
-      "colour": null,
+      "colour": "Yellow",
       "colour_hex": null,
-      "ic_type": null,
-      "silk": null,
+      "ic_type": "CoB",
+      "silk": "White",
       "silk_hex": null,
       "tapeout": "TTGF26b"
     },
