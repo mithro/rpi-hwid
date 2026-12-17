@@ -468,7 +468,7 @@ PI5_CHIPS = [(11, "gpio-brcmstb@107d517c00"), (12, "gpio-brcmstb@107d517c20"),
 @pytest.mark.parametrize(("chips", "expected"), [
     (PI3_CHIPS, 0), (PI4_CHIPS, 0), (PI5_CHIPS, 15), ([(3, "some-other-gpio")], None)])
 def test_the_header_chip_is_found_by_its_driver_label(chips, expected):
-    assert fpga.header_gpiochip(chips) == expected
+    assert fpga.jtag_header_gpiochip(chips) == expected
 
 
 def _linuxgpiod_openocd(monkeypatch):
@@ -545,7 +545,7 @@ def test_openfpgaloader_is_told_which_gpiochip_the_header_is(fake_root, monkeypa
     default lands on nothing. openocd is already told the chip by label;
     this hands it the same answer."""
     monkeypatch.setattr(fpga, "digilent_cables", list)
-    monkeypatch.setattr(fpga, "header_gpiochip", lambda chips: 15)
+    monkeypatch.setattr(fpga, "jtag_header_gpiochip", lambda chips: 15)
     monkeypatch.setattr(fpga, "gpiochips", lambda: [(15, "pinctrl-rp1")])
     seen = []
 
@@ -1988,15 +1988,16 @@ def test_own_pids_include_this_process_and_its_parent():
 def systemctl(monkeypatch):
     """Record every command the service control runs, in order, and let a
     test declare which of them fail. Yields (calls, fails); a key of `fails`
-    that appears in a command's text gives that command its result."""
+    that appears in a command's text gives that command its result, or the
+    next one of a list of them."""
     calls: list[list[str]] = []
-    fails: dict[str, tuple[int, str]] = {}
+    fails: dict[str, tuple[int, str] | list[tuple[int, str]]] = {}
 
     def fake_run_cmd(args, timeout=20):
         calls.append(list(args))
         for needle, result in fails.items():
             if needle in " ".join(args):
-                return result
+                return result.pop(0) if isinstance(result, list) else result
         return (0, "")
     monkeypatch.setattr(tinytapeout, "run_cmd", fake_run_cmd)
     return calls, fails
@@ -2057,8 +2058,74 @@ def test_a_failed_restart_leaves_the_deadman_armed(busy_board, systemctl):
     # the timer is now the only thing left that will bring the service
     # back, so it must not be cancelled: the one mention of it is the
     # stale-timer clear that arming does first
-    assert sum(tinytapeout.RESTORE_UNIT in " ".join(c) for c in calls) == 2
-    assert "systemd-run" in " ".join(calls[2])
+    ran = [" ".join(c) for c in calls]
+    armed = next(i for i, c in enumerate(ran) if "systemd-run" in c)
+    assert f"sudo -n systemctl stop {tinytapeout.RESTORE_UNIT}.timer" not in ran[armed:]
+
+
+def test_a_deadman_that_failed_before_is_cleared_before_the_next_is_armed(busy_board, systemctl):
+    """systemd-run refuses the name of a unit still loaded as failed."""
+    calls, _ = systemctl
+    tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+    ran = [" ".join(c) for c in calls]
+    cleared = ran.index(f"sudo -n systemctl reset-failed {tinytapeout.RESTORE_UNIT}.service")
+    assert cleared < next(i for i, c in enumerate(ran) if "systemd-run" in c)
+
+
+def test_a_bridge_that_ignores_sigterm_is_killed_and_given_back(busy_board, systemctl):
+    """A TT03.5 rig's bridge held out against SIGTERM for systemd's whole
+    90 s (2026-10-18). The rig is the reader's while it is read, so the
+    service is killed, the board read, and the service started again."""
+    calls, fails = systemctl
+    fails["stop fpgas-tt.service"] = [(1, "timed out after 20 s"), (0, "")]
+
+    answer = tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+
+    assert answer["sdk"] == TT06_ANSWER["sdk"], "the board was read once it was killed"
+    assert answer["service"] == {"unit": "fpgas-tt.service", "stopped": True,
+                                 "deadman": True, "restored": True, "killed": True}
+    ran = [" ".join(c) for c in calls]
+    stopped = ran.index("sudo -n systemctl stop fpgas-tt.service")
+    killed = ran.index("sudo -n systemctl kill --signal=SIGKILL fpgas-tt.service")
+    started = ran.index("sudo -n systemctl start fpgas-tt.service")
+    assert stopped < killed < started
+    # stopped again after the kill: Restart=always would bring it back
+    again = ran.index("sudo -n systemctl stop fpgas-tt.service", killed)
+    assert killed < again < started
+    # the deadman is armed afresh once the bridge is killed: the stop's own
+    # timeout has used up part of its delay, and it once fired mid-read
+    rearmed = [i for i, c in enumerate(ran) if "systemd-run" in c]
+    assert len(rearmed) == 2
+    assert killed < rearmed[1] < started
+
+
+def test_a_bridge_not_stopped_after_the_kill_is_not_called_stopped(busy_board, systemctl):
+    calls, fails = systemctl
+    fails["stop fpgas-tt.service"] = [(1, "timed out after 20 s"), (1, "still there")]
+
+    answer = tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+
+    assert "killing it failed: still there" in answer["error"]
+    assert answer["service"] == {"unit": "fpgas-tt.service", "stopped": False,
+                                 "deadman": True, "restored": None, "killed": False}
+    assert calls[-1] == ["sudo", "-n", "systemctl", "stop", "fpgas-tt.service"]
+
+
+def test_a_bridge_that_cannot_be_killed_leaves_the_deadman_armed(busy_board, systemctl):
+    """The stop is still running in systemd and stops the unit after the
+    probe has given up, so the timer must stay to start it again."""
+    calls, fails = systemctl
+    fails["stop fpgas-tt.service"] = (1, "timed out after 20 s")
+    fails["kill --signal=SIGKILL"] = (1, "Failed to kill unit")
+
+    answer = tinytapeout.read_repl("/dev/ttyACM0", timeout=5)
+
+    assert answer["error"].startswith("stopping fpgas-tt.service failed")
+    assert "killing it failed" in answer["error"]
+    assert answer["service"] == {"unit": "fpgas-tt.service", "stopped": False,
+                                 "deadman": True, "restored": None, "killed": False}
+    assert not any(" ".join(c).endswith(f"stop {tinytapeout.RESTORE_UNIT}.timer")
+                   for c in calls[2:]), "armed, then never cancelled"
 
 
 def test_nothing_is_stopped_without_passwordless_sudo(busy_board, systemctl):
@@ -2204,7 +2271,7 @@ def test_run_cmd_never_raises():
 def test_tinytapeout_collect_walks_the_usb_tree(fake_root, monkeypatch):
     asked = []
 
-    def fake_read_repl(tty, timeout=10, take_port=True):
+    def fake_read_repl(tty, timeout=10, take_port=True, read_rom=False):
         asked.append(tty)
         return TT06_ANSWER
     monkeypatch.setattr(tinytapeout, "read_repl", fake_read_repl)
@@ -2225,7 +2292,8 @@ def test_tinytapeout_collect_walks_the_usb_tree(fake_root, monkeypatch):
 
 def test_merge_tinytapeout_into_probe_document(fake_root, monkeypatch):
     monkeypatch.setattr(tinytapeout, "read_repl",
-                        lambda tty, timeout=10, take_port=True: TT06_ANSWER)
+                        lambda tty, timeout=10, take_port=True, read_rom=False:
+                        TT06_ANSWER)
     d = probe.collect()
     d["verdict"] = probe.verdict(d)
     tinytapeout.merge_tinytapeout(d, tinytapeout.collect_tinytapeout())
@@ -2236,7 +2304,8 @@ def test_merge_tinytapeout_into_probe_document(fake_root, monkeypatch):
 
 def test_tinytapeout_main_prints_text_and_json(fake_root, capsys, monkeypatch):
     monkeypatch.setattr(tinytapeout, "read_repl",
-                        lambda tty, timeout=10, take_port=True: TT06_ANSWER)
+                        lambda tty, timeout=10, take_port=True, read_rom=False:
+                        TT06_ANSWER)
     monkeypatch.setattr("sys.argv", ["tinytapeout.py"])
     tinytapeout.main()
     out = capsys.readouterr().out
@@ -2901,3 +2970,32 @@ def test_main_passes_the_bus_switches(monkeypatch, capsys, argv, want):
                         lambda user_bus=None: got.append(user_bus) or dict(d_iter))
     probe.main()
     assert got == [want]
+
+
+# A redefinition the embedded script already carries, each checked to leave
+# its callers working: `main` is skipped when embedded; the others are
+# follow-ups, not crashes (fpga's sh lacks probe's run_bounded hang guard).
+KNOWN_REDEFINED = {"main", "sh", "describe", "flash_uid_from_raw"}
+
+
+def test_no_module_in_the_host_script_replaces_another_ones_function():
+    """collect sends one script: probe.py, then the modules it was asked for,
+    run as one file, so a later module's function silently replaces an
+    earlier one of the same name. fpga.py's header_gpiochip(chips) once did
+    that to probe.py's header_gpiochip(bus), and every --jtag read failed
+    with "'HeaderBus' object is not iterable"."""
+    import ast
+
+    from rpi_hwid import collect
+
+    script = collect.probe_source(
+        fpga=True, jtag=True, tinytapeout=True, esp32=True,
+        esp32_radio=["x"], esp32_gps=["x"], sdr=True)
+    first, clashes = {}, set()
+    for node in ast.parse(script).body:
+        if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            continue
+        if node.name in first and ast.dump(first[node.name]) != ast.dump(node):
+            clashes.add(node.name)
+        first.setdefault(node.name, node)
+    assert clashes - KNOWN_REDEFINED == set()

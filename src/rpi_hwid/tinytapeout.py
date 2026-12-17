@@ -413,6 +413,81 @@ except Exception as e:
 print(json.dumps(d))
 """
 
+# A chip ROM the SDK would not trust, read by the probe with the SDK's own
+# ChipROM helpers, only when asked (read_rom) and only where the SDK said
+# "unknown". The SDK wants address 0 to give 0x78 and address 129 to give
+# 0x00 before it reads a byte of the descriptor; a TT04's ROM passes the
+# first and fails the second ("Fake reporting at tt04 chip", ttboard
+# boot/rom.py) though its descriptor is the same ASCII key=value at bytes
+# 32-127. So only the first is required here, and the text is accepted only
+# if it parses (rom_from_read). The SDK's _send_and_rcv gives a LogicArray
+# on SDK 2.0.4, not an int, so each value goes through int(). This selects
+# project 0 and drives ui_in, as the SDK's own boot read does; the project
+# enabled before is enabled again, and err_restore says why where that was
+# not possible: the SDK names no enabled project (one selected through the
+# mux by hand, or on a shuttle it has no project index for), or its
+# enable() raises, or refuses with False (a project marked dangerous).
+ROM_SNIPPET = """
+import json
+d = {}
+try:
+    from ttboard.boot.rom import ChipROM
+    t = globals().get('tt')
+    sp = getattr(getattr(t, 'shuttle', None), '_shuttle_props', None)
+    if not isinstance(sp, ChipROM):
+        d['err'] = 'the shuttle is not read from a chip ROM'
+    else:
+        was = getattr(t.shuttle, 'enabled', None)
+        try:
+            sp.project_mux.reset_and_clock_mux(0)
+            d['magic0'] = int(sp._send_and_rcv(0))
+            d['magic129'] = int(sp._send_and_rcv(129))
+            text = ''
+            if d['magic0'] == 0x78:
+                for i in range(32, 128):
+                    b = int(sp._send_and_rcv(i))
+                    if b == 0:
+                        break
+                    text += chr(b)
+            d['text'] = text
+        finally:
+            try:
+                sp.project_mux.disable()
+                name = None if was is None else getattr(was, 'name', str(was))
+                if was is None:
+                    d['err_restore'] = 'the SDK named no project as enabled before the read'
+                elif was.enable() is False:
+                    d['err_restore'] = 'the SDK refused to enable ' + name + ' again'
+                else:
+                    d['restored'] = name
+            except Exception as e:
+                d['err_restore'] = repr(e)
+except Exception as e:
+    d['err'] = repr(e)
+print(json.dumps(d))
+"""
+
+
+def rom_from_read(answer, read):
+    """Fold the probe's own ROM read (ROM_SNIPPET's answer) into `answer`:
+    its rom where the text is printable key=value lines naming a shuttle,
+    and in every case what the read saw, under rom_probe."""
+    answer["rom_probe"] = read
+    text = read.get("text") or ""
+    if not text or any(not (32 <= ord(c) < 127 or c == "\n") for c in text):
+        return
+    rom = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k.strip():
+            rom[k.strip()] = v.strip()
+    if rom.get("shuttle"):
+        answer["rom"] = {"shuttle": rom["shuttle"], "repo": rom.get("repo", ""),
+                         "commit": rom.get("commit", "")}
+        answer["rom_text"] = text
+        answer["rom_read_by_probe"] = True
+
+
 RAW_REPL_BANNER = b"raw REPL; CTRL-B to exit\r\n>"
 
 
@@ -647,6 +722,9 @@ def arm_restore(unit, delay=RESTORE_DELAY):
     that the window it covers begins where the risk does.
     """
     run_cmd(SUDO + ["systemctl", "stop", RESTORE_UNIT + ".timer"])
+    # A deadman whose start failed stays loaded as "failed", and systemd-run
+    # refuses its name until that is cleared. Not loaded is the usual answer.
+    run_cmd(SUDO + ["systemctl", "reset-failed", RESTORE_UNIT + ".service"])
     rc = run_cmd(SUDO + [
         "systemd-run", "--quiet", "--unit=" + RESTORE_UNIT,
         "--on-active=%ds" % delay, "--timer-property=AccuracySec=1s",
@@ -736,7 +814,7 @@ def service_holding(tty):
     return (unit, None)
 
 
-def take_port_from(tty, timeout, unit):
+def take_port_from(tty, timeout, unit, read_rom=False):
     """Stop `unit`, read the board, start `unit` again; returns the read's
     answer with a "service" key recording what was done to it.
 
@@ -749,17 +827,35 @@ def take_port_from(tty, timeout, unit):
     service["deadman"] = arm_restore(unit)
     rc, out = run_cmd(SUDO + ["systemctl", "stop", unit])
     if rc != 0:
-        disarm_restore()
-        answer = blame(tty, "stopping %s failed: %s" % (unit, out))
-        answer["service"] = service
-        return answer
+        # A bridge that ignores SIGTERM (a TT03.5 rig's, 2026-10-18, held
+        # out for systemd's whole 90 s) is killed: the rig is the reader's
+        # while it is being read, and the restart below brings it back.
+        # Stopped once more after the kill: where the first stop left no job
+        # behind, Restart=always would have the unit back a second later.
+        krc, kout = run_cmd(SUDO + ["systemctl", "kill", "--signal=SIGKILL", unit])
+        if krc == 0:
+            krc, kout = run_cmd(SUDO + ["systemctl", "stop", unit])
+        service["killed"] = krc == 0
+        if krc == 0:
+            # The stop's timeout has eaten into the deadman's delay: armed
+            # afresh, so that it cannot start the bridge again mid-read (it
+            # did, 20 s of stop and the read later, and took the port back).
+            service["deadman"] = arm_restore(unit)
+        else:
+            # The deadman stays armed: the stop is still running in systemd
+            # and stops the unit after we have given up. Starting a unit
+            # that is already running does nothing.
+            answer = blame(tty, "stopping %s failed: %s; killing it failed: %s" % (
+                unit, out, kout))
+            answer["service"] = service
+            return answer
     service["stopped"] = True
     try:
         fd, why = wait_for_port(tty, min(timeout, 10))
         if fd is None:
             answer = blame(tty, "%s was stopped but %s stayed busy: %s" % (unit, tty, why))
         else:
-            answer = repl_on(fd, tty, timeout)
+            answer = repl_on(fd, tty, timeout, read_rom)
     finally:
         rc, out = run_cmd(SUDO + ["systemctl", "start", unit])
         service["restored"] = rc == 0
@@ -825,10 +921,26 @@ def blame(tty, what):
     return {"error": str(what)}
 
 
-def repl_on(fd, tty, timeout):
-    """Drive the REPL on an already-open `fd`, closing it either way."""
+def repl_on(fd, tty, timeout, read_rom=False):
+    """Drive the REPL on an already-open `fd`, closing it either way. With
+    `read_rom`, a chip ROM the SDK reported as unknown is read in the same
+    session (ROM_SNIPPET, rom_from_read)."""
     try:
         out, err = raw_repl_exec(fd, REPL_SNIPPET, timeout)
+        answer = answer_from(tty, out, err)
+        rom = answer.get("rom") or {}
+        if read_rom and (rom.get("shuttle") or "").lower() == "unknown":
+            try:
+                rout, rerr = raw_repl_exec(fd, ROM_SNIPPET, timeout)
+            except OSError as e:
+                # What the board already said stands. Whether the snippet
+                # got as far as its restore is not known.
+                answer["rom_probe"] = {
+                    "error": str(e), "err_restore": "the read did not finish, so whether the "
+                                                    "project was enabled again is not known"}
+            else:
+                rom_from_read(answer, answer_from(tty, rout, rerr))
+        return answer
     except OSError as e:
         return blame(tty, e)
     finally:
@@ -836,6 +948,10 @@ def repl_on(fd, tty, timeout):
             os.close(fd)
         except OSError:
             pass
+
+
+def answer_from(tty, out, err):
+    """The JSON a snippet printed, or {"error": why}."""
     if err.strip():
         return {"error": "snippet raised: " + err.strip()[-200:]}
     start = out.find("{")
@@ -847,7 +963,7 @@ def repl_on(fd, tty, timeout):
         return {"error": "bad JSON from the board: %r" % out[-200:]}
 
 
-def read_repl(tty, timeout=10, take_port=True):
+def read_repl(tty, timeout=10, take_port=True, read_rom=False):
     """Ask the SDK on the board what it holds. Always returns a dict: the
     board's answer (see REPL_SNIPPET), or {"error": why}.
 
@@ -861,7 +977,7 @@ def read_repl(tty, timeout=10, take_port=True):
     """
     unit, why = service_holding(tty) if take_port else (None, None)
     if unit:
-        return take_port_from(tty, timeout, unit)
+        return take_port_from(tty, timeout, unit, read_rom)
     held, _holder = service_holder(tty)
     if held:
         # A service has it and it is not ours to take. Opening it anyway
@@ -877,13 +993,25 @@ def read_repl(tty, timeout=10, take_port=True):
     except (OSError, termios.error) as e:      # termios.error is not an OSError
         answer = blame(tty, "cannot open %s: %s" % (tty, e))
     else:
-        answer = repl_on(fd, tty, timeout)
+        answer = repl_on(fd, tty, timeout, read_rom)
     if why and answer.get("error"):
         answer["error"] += "; " + why
     return answer
 
 
 # --- verdict ------------------------------------------------------------------
+
+def rom_probe_note(read):
+    """What of the probe's own ROM read went wrong, the read and the
+    restore, as phrases for the board's line; nothing for a clean one."""
+    out = []
+    failed = read.get("error") or read.get("err")
+    if failed:
+        out.append("this probe's own read of the chip ROM failed: %s" % failed)
+    if read.get("err_restore"):
+        out.append("the chip may be left with no project enabled: %s" % read["err_restore"])
+    return out
+
 
 def service_note(svc):
     """One phrase for what was done to the service that held the port, so
@@ -942,12 +1070,15 @@ def tinytapeout_verdict(d):
         why = []
         if rom:
             why.append("chip ROM shuttle=%s%s" % (
-                raw_shuttle or "?", " (forced in config.ini)" if answer.get("rom_forced") else ""))
+                raw_shuttle or "?", " (forced in config.ini)" if answer.get("rom_forced")
+                else " (read by this probe: the SDK would not trust it)"
+                if answer.get("rom_read_by_probe") else ""))
         else:
             why.append("chip ROM not cached on the board")
         for key in ("err_rom", "err_demoboard"):
             if answer.get(key):
                 why.append("%s: %s" % (key[4:], answer[key]))
+        why += rom_probe_note(answer.get("rom_probe") or {})
         why.append("demo board %s" % (demoboard or "not detected"))
         if answer.get("service"):
             why.append(service_note(answer["service"]))
@@ -978,7 +1109,7 @@ def tinytapeout_summary(boards):
     return out
 
 
-def collect_tinytapeout(repl=True, timeout=10, take_port=True):
+def collect_tinytapeout(repl=True, timeout=10, take_port=True, read_rom=False):
     t = {"usb": usb_candidates(), "repl": None}
     if repl:
         t["repl"] = {}
@@ -988,17 +1119,70 @@ def collect_tinytapeout(repl=True, timeout=10, take_port=True):
             if not u["tty"]:
                 t["repl"][u["path"]] = {"error": "no tty for this device"}
                 continue
-            t["repl"][u["path"]] = read_repl(u["tty"], timeout, take_port)
+            t["repl"][u["path"]] = read_repl(u["tty"], timeout, take_port, read_rom)
     t["boards"] = tinytapeout_verdict(t)
     t["summary"] = tinytapeout_summary(t["boards"])
     return t
 
 
+def from_identity(boards, identity):
+    """`boards` with each candidate (a MicroPython RP2 whose REPL could not
+    be read) named from fpgas-verify's identity document instead, where a
+    "tt" board there has the candidate's USB serial: the one thing sysfs
+    checks, and what the label is keyed on. A TT03.5 has no chip ROM and
+    its rig's demo board answered no REPL at all, not even Ctrl-C
+    (pi-sw2-p48, 2026-10-18), but fpgas-verify had read it at boot.
+
+    fpgas-verify lists every MicroPython RP2 on USB as "tt" before it has
+    asked one anything, so an entry that names no chip identifies nothing:
+    the candidate stays one, with fpgas-verify's reason. What the entry took
+    from the boot check's report (from_report) was read then, not now, and
+    a chip changed since has not been seen; the board's line says so."""
+    if (not isinstance(identity, dict) or identity.get("schema") != "fpgas-verify/identity"
+            or identity.get("identity_version") != 1):
+        return boards
+    known = {b.get("usb_serial"): b for b in identity.get("boards") or ()
+             if isinstance(b, dict) and b.get("kind") == "tt" and b.get("usb_serial")}
+    out = []
+    for b in boards:
+        i = known.get(b.get("usb_serial")) if b["kind"] == "rp2-micropython" else None
+        if i is None:
+            out.append(b)
+            continue
+        if not i.get("chip") or i.get("tinytapeout_error"):
+            out.append(dict(b, how="%s; fpgas-verify did not identify it either: %s" % (
+                b["how"], i.get("tinytapeout_error") or "it names no chip")))
+            continue
+        shuttle = (i.get("shuttle") or "").lower() or None
+        info = shuttle_info(shuttle)
+        report = [k for k in i.get("from_report") or () if isinstance(k, str)]
+        when = ""
+        if report:
+            when = "; from the boot check's report, not read now: " + ", ".join(report)
+        out.append({
+            "kind": "tinytapeout", "usb": b["usb"], "usb_serial": b["usb_serial"],
+            "tty": b["tty"], "shuttle": shuttle, "chip": i.get("chip"),
+            "repo": i.get("repo"), "commit": i.get("commit"),
+            "demoboard": i.get("demoboard"),
+            "demoboard_version": i.get("demoboard_version") or info["demoboard_version"],
+            "sdk": i.get("sdk"), "machine": None, "mcu": i.get("mcu"),
+            "chip_url": info["url"],
+            "from_report": report,
+            "how": "fpgas-verify identity (asked %s%s) for USB serial %s: shuttle=%s; %s" % (
+                identity.get("read_at") or "?", when, b["usb_serial"], shuttle or "?", b["how"]),
+        })
+    return out
+
+
 def merge_tinytapeout(doc, t):
-    """Fold a tinytapeout document into a Pi probe document (in place)."""
+    """Fold a tinytapeout document into a Pi probe document (in place). With
+    the FPGA module run first, a board whose REPL could not be read is named
+    from fpgas-verify's identity document (from_identity)."""
     doc["tinytapeout"] = {k: t[k] for k in ("usb", "repl")}
-    doc["verdict"]["tinytapeout"] = t["boards"]
-    doc["verdict"]["summary"]["tinytapeout"] = t["summary"]
+    identity = ((doc.get("fpga") or {}).get("fpgas_verify") or {}).get("document")
+    boards = from_identity(t["boards"], identity)
+    doc["verdict"]["tinytapeout"] = boards
+    doc["verdict"]["summary"]["tinytapeout"] = tinytapeout_summary(boards)
     return doc
 
 
